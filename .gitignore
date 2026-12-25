@@ -4,3 +4,11 @@ __pycache__/
 *.gguf
 *.weights
 *.part
+models/
+tools/
+bin/
+win-bin/
+build-win/
+llama.cpp/
+*.log
+*.pyc
