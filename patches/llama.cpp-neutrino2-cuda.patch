@@ -574,10 +574,10 @@ index 428a4a8..bdde467 100644
  static const ggml_cuda_internal_op * ggml_cuda_internal_op_find(const ggml_tensor * op) {
 diff --git a/ggml/src/ggml-cuda/neutrino2.cu b/ggml/src/ggml-cuda/neutrino2.cu
 new file mode 100644
-index 0000000..6612243
+index 0000000..a765b66
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/neutrino2.cu
-@@ -0,0 +1,762 @@
+@@ -0,0 +1,1921 @@
 +#include "neutrino2.cuh"
 +
 +#include <cmath>
@@ -607,11 +607,40 @@ index 0000000..6612243
 +#endif
 +}
 +
++static __device__ __forceinline__ void mma_m16n8k32_s8(
++        int32_t & d0, int32_t & d1, int32_t & d2, int32_t & d3,
++        uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
++        uint32_t b0, uint32_t b1) {
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
++    asm volatile(
++        "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
++        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
++        : "+r"(d0), "+r"(d1), "+r"(d2), "+r"(d3)
++        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
++#else
++    GGML_UNUSED_VARS(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
++    NO_DEVICE_CODE;
++#endif
++}
++
++static constexpr uint32_t kTbHeadWords = 16u;
++
++static __device__ __forceinline__ uint32_t tb_word_has_m128(const uint32_t v) {
++    const uint32_t u = v ^ 0x80808080u;
++    return ((u - 0x01010101u) & ~u & 0x80808080u);
++}
++
++struct tb_chunk {
++    uint32_t expert;
++    uint32_t start;
++    uint32_t count;
++};
++
 +// ---------------------------------------------------------------------------
 +// 1. Rotation + per-TILE int8 quantization (shared by mul_mat_id_tb and inkling2_rot)
-+// y = (Q x H) (sign * x), packed per vector as: HEAD float32 scales, then N/4 packed int8x4 words
++// y = (Q x H) (sign * x), packed per vector as: [HEAD_WORDS header (first HEAD_SCALES float32 scales)][N/4 packed int8x4]
 +// ---------------------------------------------------------------------------
-+template <int N, int NQ, int TILE, int HEAD>
++template <int N, int NQ, int TILE, int HEAD_SCALES, int HEAD_WORDS>
 +static __global__ void mul_mat_id_tb_rot_kernel(
 +        const float    * __restrict__ data_b,
 +        const float    * __restrict__ data_sign,
@@ -626,20 +655,24 @@ index 0000000..6612243
 +    constexpr int NH = N / NQ; // power of 2
 +
 +    __shared__ float    x[N];
-+    __shared__ uint32_t peak[HEAD];
++    __shared__ uint32_t peak[HEAD_SCALES];
++    __shared__ float    s_q[NQ * NQ];
 +
 +    const uint32_t id    = threadIdx.x;
 +    const uint32_t vec   = blockIdx.x;
 +    const uint32_t token = vec / n_b;
 +    const uint32_t used  = vec - token * n_b;
-+    const uint32_t b_off = token * b_stride_token + used * b_stride_used;
-+    const uint32_t y_off = vec * y_stride;
++    const uint64_t b_off = static_cast<uint64_t>(token) * b_stride_token + static_cast<uint64_t>(used) * b_stride_used;
++    const uint64_t y_off = static_cast<uint64_t>(vec) * y_stride;
 +
 +    for (int i = id; i < N; i += WG) {
 +        x[i] = data_b[b_off + i] * data_sign[i];
 +    }
-+    for (int i = id; i < HEAD; i += WG) {
-+        peak[i] = 0u;
++    if (id < NQ * NQ) {
++        s_q[id] = data_q[id];
++    }
++    if (id < HEAD_SCALES) {
++        peak[id] = 0u;
 +    }
 +    __syncthreads();
 +
@@ -687,7 +720,7 @@ index 0000000..6612243
 +            float s = 0.0f;
 +            #pragma unroll
 +            for (int k = 0; k < NQ; ++k) {
-+                s += data_q[i*NQ + k] * col[k];
++                s += s_q[i*NQ + k] * col[k];
 +            }
 +            const int idx = i*NH + h;
 +            x[idx] = s;
@@ -696,8 +729,8 @@ index 0000000..6612243
 +    }
 +    __syncthreads();
 +
-+    for (int i = id; i < HEAD; i += WG) {
-+        data_y[y_off + i] = __float_as_uint(__uint_as_float(peak[i]) / 127.0f);
++    if (id < HEAD_SCALES) {
++        data_y[y_off + id] = __float_as_uint(__uint_as_float(peak[id]) / 127.0f);
 +    }
 +    for (int i = id; i < N / 4; i += WG) {
 +        const float m   = __uint_as_float(peak[(4*i) / TILE]);
@@ -706,14 +739,159 @@ index 0000000..6612243
 +        const uint32_t v1 = static_cast<uint32_t>(__float2int_rn(x[4*i + 1] * inv)) & 0xFFu;
 +        const uint32_t v2 = static_cast<uint32_t>(__float2int_rn(x[4*i + 2] * inv)) & 0xFFu;
 +        const uint32_t v3 = static_cast<uint32_t>(__float2int_rn(x[4*i + 3] * inv)) & 0xFFu;
-+        data_y[y_off + HEAD + i] = v0 | (v1 << 8) | (v2 << 16) | (v3 << 24);
++        data_y[y_off + HEAD_WORDS + i] = v0 | (v1 << 8) | (v2 << 16) | (v3 << 24);
 +    }
 +}
 +
 +// ---------------------------------------------------------------------------
 +// 2. Trellis-coded MoE expert / vocab tail matmul (GGML_OP_MUL_MAT_ID_TB)
 +// ---------------------------------------------------------------------------
-+template <int ROWS>
++template <bool USE_SMEM_Y, int NV, bool EXACT_SWAR>
++static __device__ __forceinline__ void tb_hash_dp4a(
++        uint32_t                     m,
++        const uint32_t * __restrict__ s_codebook,
++        const uint32_t * __restrict__ y_src,
++        uint32_t                     y_i,
++        int32_t                    (&isum)[NV]) {
++    m ^= m >> 8;
++    m  = (m * 0x88B5u) & 0xFFFFu;
++    m ^= m >> 7;
++    m  = (m * 0xDB2Du) & 0xFFFFu;
++    m ^= m >> 9;
++
++    const uint32_t c      = s_codebook[m & 1023u];
++    const uint32_t neg    = (((m >> 10) & 0xFu) * 0x00204081u) & 0x01010101u;
++    const uint32_t wv_raw = tb_rotr32(c, (m >> 14) * 8u) ^ (neg * 255u);
++
++    if constexpr (EXACT_SWAR) {
++        // Safe when codebook contains no -128 (0x80) bytes: (~b & 0x7F) + 1 cannot carry into bit 7.
++        const int32_t wv = static_cast<int32_t>(((wv_raw & 0x7F7F7F7Fu) + neg) ^ (wv_raw & 0x80808080u));
++        if constexpr (USE_SMEM_Y) {
++            #pragma unroll
++            for (int v = 0; v < NV; ++v) {
++                const int32_t yv = static_cast<int32_t>(y_src[v * 144 + y_i]);
++                isum[v] = tb_dp4a(wv, yv, isum[v]);
++            }
++        } else {
++            const int32_t yv = static_cast<int32_t>(__ldg(&y_src[y_i]));
++            isum[0] = tb_dp4a(wv, yv, isum[0]);
++        }
++    } else {
++        const int32_t wv = static_cast<int32_t>(wv_raw);
++        const int32_t ng = static_cast<int32_t>(neg);
++        if constexpr (USE_SMEM_Y) {
++            #pragma unroll
++            for (int v = 0; v < NV; ++v) {
++                const int32_t yv = static_cast<int32_t>(y_src[v * 144 + y_i]);
++                isum[v] = tb_dp4a(wv, yv, isum[v]);
++                isum[v] = tb_dp4a(ng, yv, isum[v]);
++            }
++        } else {
++            const int32_t yv = static_cast<int32_t>(__ldg(&y_src[y_i]));
++            isum[0] = tb_dp4a(wv, yv, isum[0]);
++            isum[0] = tb_dp4a(ng, yv, isum[0]);
++        }
++    }
++}
++
++template <int RATE, bool USE_SMEM_Y, int NV, bool EXACT_SWAR>
++static __device__ __forceinline__ void tb_tile_dot(
++        const uint32_t * __restrict__ data_a,
++        uint32_t                      base,
++        uint32_t                      rate_rt,
++        uint32_t                      n_words_rt,
++        const uint32_t * __restrict__ s_codebook,
++        const uint32_t * __restrict__ y_src,
++        int32_t                     (&isum)[NV]) {
++    if constexpr (RATE == 4) {
++        // 18 words/tile, lead=0, branchless: 2 steps of 4 values consume 1 word (shifts 16 then 0).
++        constexpr uint32_t NW = 18u;
++        uint32_t w2    = __ldg(&data_a[base + 32u * (NW - 2u)]);
++        uint32_t w1    = __ldg(&data_a[base + 32u * (NW - 1u)]);
++        uint32_t w0    = __ldg(&data_a[base]);
++        uint32_t next0 = __ldg(&data_a[base + 32u * 1u]);
++        uint32_t next1 = __ldg(&data_a[base + 32u * 2u]);
++        for (uint32_t kw = 0u; kw < NW; ++kw) {
++            const uint32_t t0  = kw * 8u;
++            const uint32_t lo0 = tb_funnel_shift(w1, w0, 16u);
++            const uint32_t hi0 = tb_funnel_shift(w2, w1, 16u);
++            #pragma unroll
++            for (uint32_t i = 0u; i < 4u; ++i) {
++                tb_hash_dp4a<USE_SMEM_Y, NV, EXACT_SWAR>(
++                    tb_funnel_shift(hi0, lo0, (3u - i) * 4u) & 0xFFFFu, s_codebook, y_src, t0 + i, isum);
++            }
++            const uint32_t t1 = t0 + 4u;
++            #pragma unroll
++            for (uint32_t i = 0u; i < 4u; ++i) {
++                tb_hash_dp4a<USE_SMEM_Y, NV, EXACT_SWAR>(
++                    tb_funnel_shift(w1, w0, (3u - i) * 4u) & 0xFFFFu, s_codebook, y_src, t1 + i, isum);
++            }
++            w2    = w1;
++            w1    = w0;
++            w0    = next0;
++            next0 = next1;
++            next1 = __ldg(&data_a[base + 32u * min(kw + 3u, NW - 1u)]);
++        }
++    } else if constexpr (RATE == 8) {
++        // 36 words/tile, lead=0, branchless: 1 step of 4 values consumes 1 word (shift=0).
++        constexpr uint32_t NW = 36u;
++        uint32_t w1    = __ldg(&data_a[base + 32u * (NW - 1u)]);
++        uint32_t w0    = __ldg(&data_a[base]);
++        uint32_t next0 = __ldg(&data_a[base + 32u * 1u]);
++        for (uint32_t kw = 0u; kw < NW; ++kw) {
++            const uint32_t t0 = kw * 4u;
++            tb_hash_dp4a<USE_SMEM_Y, NV, EXACT_SWAR>(tb_funnel_shift(w1, w0, 24u) & 0xFFFFu, s_codebook, y_src, t0 + 0u, isum);
++            tb_hash_dp4a<USE_SMEM_Y, NV, EXACT_SWAR>(tb_funnel_shift(w1, w0, 16u) & 0xFFFFu, s_codebook, y_src, t0 + 1u, isum);
++            tb_hash_dp4a<USE_SMEM_Y, NV, EXACT_SWAR>(tb_funnel_shift(w1, w0,  8u) & 0xFFFFu, s_codebook, y_src, t0 + 2u, isum);
++            tb_hash_dp4a<USE_SMEM_Y, NV, EXACT_SWAR>(w0 & 0xFFFFu,                           s_codebook, y_src, t0 + 3u, isum);
++            w1    = w0;
++            w0    = next0;
++            next0 = __ldg(&data_a[base + 32u * min(kw + 2u, NW - 1u)]);
++        }
++    } else {
++        constexpr int AHEAD = 2;
++        const uint32_t rate    = (RATE > 0) ? static_cast<uint32_t>(RATE) : rate_rt;
++        const uint32_t n_words = (RATE > 0) ? ((144u * static_cast<uint32_t>(RATE) + 31u) >> 5) : n_words_rt;
++        const uint32_t lead    = (RATE > 0) ? ((static_cast<uint32_t>(RATE) & 1u) * 16u) : ((rate_rt & 1u) * 16u);
++
++        uint32_t w2 = __ldg(&data_a[base + 32u * (n_words - 2u)]);
++        uint32_t w1 = __ldg(&data_a[base + 32u * (n_words - 1u)]);
++        uint32_t w0 = __ldg(&data_a[base]);
++        uint32_t next[AHEAD];
++        #pragma unroll
++        for (int i = 0; i < AHEAD; ++i) {
++            next[i] = __ldg(&data_a[base + 32u * min(static_cast<uint32_t>(1 + i), n_words - 1u)]);
++        }
++        uint32_t k   = 0u;
++        uint32_t end = lead;
++
++        for (uint32_t t = 0u; t < 144u; t += 4u) {
++            end += 4u * rate;
++            if (end > 32u * (k + 1u)) {
++                ++k;
++                w2 = w1;
++                w1 = w0;
++                w0 = next[0];
++                #pragma unroll
++                for (int i = 0; i + 1 < AHEAD; ++i) {
++                    next[i] = next[i + 1];
++                }
++                next[AHEAD - 1] = __ldg(&data_a[base + 32u * min(k + AHEAD, n_words - 1u)]);
++            }
++            const uint32_t shift = 32u * (k + 1u) - end;
++            const uint32_t lo    = tb_funnel_shift(w1, w0, shift);
++            const uint32_t hi    = tb_funnel_shift(w2, w1, shift);
++
++            #pragma unroll
++            for (uint32_t i = 0u; i < 4u; ++i) {
++                tb_hash_dp4a<USE_SMEM_Y, NV, EXACT_SWAR>(
++                    tb_funnel_shift(hi, lo, (3u - i) * rate) & 0xFFFFu, s_codebook, y_src, t + i, isum);
++            }
++        }
++    }
++}
++
++template <int ROWS, int SPLIT, uint32_t HEAD_WORDS>
 +static __global__ void mul_mat_id_tb_kernel(
 +        const uint32_t * __restrict__ data_a,
 +        const uint32_t * __restrict__ data_y,
@@ -730,82 +908,659 @@ index 0000000..6612243
 +        const uint32_t                y_stride_token,
 +        const uint32_t                d_stride_used,
 +        const uint32_t                d_stride_token) {
++    constexpr int WG = ROWS * SPLIT;
++
 +    __shared__ uint32_t s_codebook[1024];
-+    for (uint32_t i = threadIdx.x; i < 1024u; i += ROWS) {
++    __shared__ float    partial[SPLIT * ROWS];
++
++    const uint32_t local = threadIdx.x;
++    for (uint32_t i = local; i < 1024u; i += WG) {
 +        s_codebook[i] = data_codebook[i];
 +    }
 +    __syncthreads();
 +
-+    const uint32_t row   = blockIdx.x * ROWS + threadIdx.x;
-+    const uint32_t group = blockIdx.y;
-+    if (row >= n_rows) {
-+        return;
-+    }
++    const uint32_t part      = (SPLIT > 1) ? (local / ROWS) : 0u;
++    const uint32_t row_local = (SPLIT > 1) ? (local % ROWS) : local;
++    const uint32_t row       = blockIdx.x * ROWS + row_local;
++    const bool     valid     = row < n_rows;
++    const uint32_t r         = valid ? row : (n_rows - 1u);
++    const uint32_t group     = blockIdx.y;
 +
 +    const uint32_t token = group / n_used;
 +    const uint32_t used  = group - token * n_used;
-+    const int32_t  a     = data_ids[token * ids_stride + used];
-+    const uint32_t y_off = token * y_stride_token + used * y_stride_used;
-+    const uint32_t d_off = token * d_stride_token + used * d_stride_used;
++    const int32_t  a     = data_ids[static_cast<uint64_t>(token) * ids_stride + used];
++    const uint64_t y_off = static_cast<uint64_t>(token) * y_stride_token + static_cast<uint64_t>(used) * y_stride_used;
++    const uint64_t d_off = static_cast<uint64_t>(token) * d_stride_token + static_cast<uint64_t>(used) * d_stride_used;
 +
 +    const uint32_t rate    = static_cast<uint32_t>(data_index[2*a + 1]);
 +    const uint32_t n_words = (144u * rate + 31u) >> 5;
-+    const uint32_t lead    = (rate & 1u) * 16u;
 +
-+    uint32_t base = static_cast<uint32_t>(data_index[2*a]) + (row / 32u) * 32u * n_tiles * n_words + (row & 31u);
++    uint32_t base = static_cast<uint32_t>(data_index[2*a]) +
++                    ((r / 32u) * n_tiles + part) * 32u * n_words + (r & 31u);
 +
 +    float sum = 0.0f;
 +
-+    for (uint32_t tile = 0; tile < n_tiles; ++tile) {
-+        int32_t isum = 0;
++    for (uint32_t tile = part; tile < n_tiles; tile += SPLIT) {
++        int32_t isum[1] = {0};
++        const uint32_t * y_ptr = data_y + y_off + HEAD_WORDS + tile * 144u;
++        // For NV=1, two dp4a instructions cost fewer ops than SWAR negation + one dp4a and handle -128 natively.
++        switch (rate) {
++            case 4u: tb_tile_dot<4, false, 1, false>(data_a, base, 4u, 18u, s_codebook, y_ptr, isum); break;
++            case 5u: tb_tile_dot<5, false, 1, false>(data_a, base, 5u, 23u, s_codebook, y_ptr, isum); break;
++            case 6u: tb_tile_dot<6, false, 1, false>(data_a, base, 6u, 27u, s_codebook, y_ptr, isum); break;
++            case 7u: tb_tile_dot<7, false, 1, false>(data_a, base, 7u, 32u, s_codebook, y_ptr, isum); break;
++            case 8u: tb_tile_dot<8, false, 1, false>(data_a, base, 8u, 36u, s_codebook, y_ptr, isum); break;
++            default: tb_tile_dot<0, false, 1, false>(data_a, base, rate, n_words, s_codebook, y_ptr, isum); break;
++        }
++        sum += static_cast<float>(isum[0]) * __uint_as_float(__ldg(&data_y[y_off + tile]));
++        base += SPLIT * 32u * n_words;
++    }
 +
-+        uint32_t w2 = data_a[base + 32u * (n_words - 2u)];
-+        uint32_t w1 = data_a[base + 32u * (n_words - 1u)];
-+        uint32_t w0 = data_a[base];
++    if (SPLIT > 1) {
++        partial[local] = sum;
++        __syncthreads();
++        if (part > 0u) {
++            return;
++        }
++        #pragma unroll
++        for (int i = 1; i < SPLIT; ++i) {
++            sum += partial[i * ROWS + row_local];
++        }
++    }
++
++    if (valid) {
++        data_d[d_off + r] = sum * data_scale[static_cast<size_t>(a) * n_rows + r];
++    }
++}
++
++static __global__ void tb_group_ids_kernel(
++        const int32_t * __restrict__ ids,
++        uint32_t                     n_pairs,
++        uint32_t                     n_used,
++        uint32_t                     ids_stride,
++        uint32_t                     n_experts,
++        uint32_t                     nv,
++        int32_t       * __restrict__ sorted_pairs,
++        tb_chunk      * __restrict__ chunks,
++        uint32_t                     max_chunks) {
++    __shared__ uint32_t count[256];
++    __shared__ uint32_t offset[256];
++    __shared__ uint32_t cursor[256];
++    __shared__ uint32_t chunk_off[256];
++    __shared__ uint32_t total_chunks;
++
++    const uint32_t tid = threadIdx.x;
++    if (tid < n_experts) {
++        count[tid] = 0u;
++    }
++    __syncthreads();
++
++    for (uint32_t g = tid; g < n_pairs; g += blockDim.x) {
++        const uint32_t tok = g / n_used;
++        const uint32_t u   = g - tok * n_used;
++        const int32_t  e   = ids[static_cast<uint64_t>(tok) * ids_stride + u];
++        atomicAdd(&count[e], 1u);
++    }
++    __syncthreads();
++
++    if (tid == 0u) {
++        uint32_t off  = 0u;
++        uint32_t coff = 0u;
++        for (uint32_t e = 0u; e < n_experts; ++e) {
++            offset[e]    = off;
++            cursor[e]    = off;
++            chunk_off[e] = coff;
++            const uint32_t c = count[e];
++            off  += c;
++            coff += (c + nv - 1u) / nv;
++        }
++        total_chunks = coff;
++    }
++    __syncthreads();
++
++    for (uint32_t g = tid; g < n_pairs; g += blockDim.x) {
++        const uint32_t tok = g / n_used;
++        const uint32_t u   = g - tok * n_used;
++        const int32_t  e   = ids[static_cast<uint64_t>(tok) * ids_stride + u];
++        const uint32_t dst = atomicAdd(&cursor[e], 1u);
++        sorted_pairs[dst]  = static_cast<int32_t>(g);
++    }
++    __syncthreads();
++
++    for (uint32_t e = tid; e < n_experts; e += blockDim.x) {
++        const uint32_t c     = count[e];
++        const uint32_t base  = offset[e];
++        const uint32_t nc    = (c + nv - 1u) / nv;
++        const uint32_t cbase = chunk_off[e];
++        for (uint32_t k = 0u; k < nc; ++k) {
++            const uint32_t st  = k * nv;
++            const uint32_t cnt = min(nv, c - st);
++            chunks[cbase + k] = tb_chunk{e, base + st, cnt};
++        }
++    }
++    for (uint32_t k = total_chunks + tid; k < max_chunks; k += blockDim.x) {
++        chunks[k] = tb_chunk{0u, 0u, 0u};
++    }
++}
++
++template <int ROWS, int NV, uint32_t HEAD_WORDS>
++static __global__ void mul_mat_id_tb_grouped_kernel(
++        const uint32_t * __restrict__ data_a,
++        const uint32_t * __restrict__ data_y,
++        const int32_t  * __restrict__ sorted_pairs,
++        const tb_chunk * __restrict__ chunks,
++        const int32_t  * __restrict__ data_index,
++        const float    * __restrict__ data_scale,
++        const uint32_t * __restrict__ data_codebook,
++        float          * __restrict__ data_d,
++        const uint32_t                n_rows,
++        const uint32_t                n_tiles,
++        const uint32_t                n_used,
++        const uint32_t                y_stride_used,
++        const uint32_t                y_stride_token,
++        const uint32_t                d_stride_used,
++        const uint32_t                d_stride_token) {
++    const tb_chunk ch  = chunks[blockIdx.y];
++    const uint32_t cnt = ch.count;
++    if (cnt == 0u) {
++        return;
++    }
++
++    __shared__ uint32_t s_codebook[1024];
++    __shared__ uint32_t s_has_m128;
++    __shared__ uint32_t s_y[NV * 144];
++    __shared__ float    s_ys[NV];
++    __shared__ uint64_t s_yoff[NV];
++    __shared__ uint64_t s_doff[NV];
++
++    const uint32_t local = threadIdx.x;
++    if (local == 0u) {
++        s_has_m128 = 0u;
++    }
++    __syncthreads();
++
++    uint32_t local_m128 = 0u;
++    for (uint32_t i = local; i < 1024u; i += ROWS) {
++        const uint32_t val = data_codebook[i];
++        s_codebook[i] = val;
++        local_m128 |= tb_word_has_m128(val);
++    }
++    if (local_m128 != 0u) {
++        atomicOr(&s_has_m128, 1u);
++    }
++    if (local < NV) {
++        if (local < cnt) {
++            const uint32_t pair  = static_cast<uint32_t>(sorted_pairs[ch.start + local]);
++            const uint32_t token = pair / n_used;
++            const uint32_t used  = pair - token * n_used;
++            s_yoff[local] = static_cast<uint64_t>(token) * y_stride_token +
++                            static_cast<uint64_t>(used) * y_stride_used;
++            s_doff[local] = static_cast<uint64_t>(token) * d_stride_token +
++                            static_cast<uint64_t>(used) * d_stride_used;
++        } else {
++            s_yoff[local] = 0u;
++            s_doff[local] = 0u;
++        }
++    }
++    __syncthreads();
++
++    const bool     exact_swar = (s_has_m128 == 0u);
++    const uint32_t row        = blockIdx.x * ROWS + local;
++    const bool     valid      = row < n_rows;
++    const uint32_t r          = valid ? row : (n_rows - 1u);
++    const uint32_t a          = ch.expert;
++
++    const uint32_t rate    = static_cast<uint32_t>(data_index[2*a + 1]);
++    const uint32_t n_words = (144u * rate + 31u) >> 5;
++
++    uint32_t base = static_cast<uint32_t>(data_index[2*a]) +
++                    (r / 32u) * n_tiles * 32u * n_words + (r & 31u);
++
++    float sum[NV];
++    #pragma unroll
++    for (int v = 0; v < NV; ++v) {
++        sum[v] = 0.0f;
++    }
++
++    for (uint32_t tile = 0u; tile < n_tiles; ++tile) {
++        for (uint32_t idx = local; idx < static_cast<uint32_t>(NV * 144); idx += ROWS) {
++            const uint32_t v = idx / 144u;
++            const uint32_t w = idx - v * 144u;
++            s_y[idx] = (v < cnt) ? __ldg(&data_y[s_yoff[v] + HEAD_WORDS + tile * 144u + w]) : 0u;
++        }
++        if (local < NV) {
++            s_ys[local] = (local < cnt) ? __uint_as_float(__ldg(&data_y[s_yoff[local] + tile])) : 0.0f;
++        }
++        __syncthreads();
++
++        int32_t isum[NV];
++        #pragma unroll
++        for (int v = 0; v < NV; ++v) {
++            isum[v] = 0;
++        }
++
++        if (exact_swar) {
++            switch (rate) {
++                case 4u: tb_tile_dot<4, true, NV, true>(data_a, base, 4u, 18u, s_codebook, s_y, isum); break;
++                case 5u: tb_tile_dot<5, true, NV, true>(data_a, base, 5u, 23u, s_codebook, s_y, isum); break;
++                case 6u: tb_tile_dot<6, true, NV, true>(data_a, base, 6u, 27u, s_codebook, s_y, isum); break;
++                case 7u: tb_tile_dot<7, true, NV, true>(data_a, base, 7u, 32u, s_codebook, s_y, isum); break;
++                case 8u: tb_tile_dot<8, true, NV, true>(data_a, base, 8u, 36u, s_codebook, s_y, isum); break;
++                default: tb_tile_dot<0, true, NV, true>(data_a, base, rate, n_words, s_codebook, s_y, isum); break;
++            }
++        } else {
++            // Exact fallback when codebook contains -128 (0x80), e.g., synthetic random test inputs.
++            tb_tile_dot<0, true, NV, false>(data_a, base, rate, n_words, s_codebook, s_y, isum);
++        }
++
++        #pragma unroll
++        for (int v = 0; v < NV; ++v) {
++            sum[v] += static_cast<float>(isum[v]) * s_ys[v];
++        }
++        base += 32u * n_words;
++        __syncthreads();
++    }
++
++    if (valid) {
++        const float sc = data_scale[static_cast<size_t>(a) * n_rows + r];
++        for (uint32_t v = 0u; v < cnt; ++v) {
++            data_d[s_doff[v] + r] = sum[v] * sc;
++        }
++    }
++}
++
++template <bool EXACT_SWAR>
++static __device__ __forceinline__ void tb_decode_word(
++        uint32_t                      m,
++        const uint32_t * __restrict__ s_codebook,
++        uint32_t                    & out_w,
++        uint32_t                    & out_neg) {
++    m ^= m >> 8;
++    m  = (m * 0x88B5u) & 0xFFFFu;
++    m ^= m >> 7;
++    m  = (m * 0xDB2Du) & 0xFFFFu;
++    m ^= m >> 9;
++
++    const uint32_t c      = s_codebook[m & 1023u];
++    const uint32_t neg    = (((m >> 10) & 0xFu) * 0x00204081u) & 0x01010101u;
++    const uint32_t wv_raw = tb_rotr32(c, (m >> 14) * 8u) ^ (neg * 255u);
++    if constexpr (EXACT_SWAR) {
++        // Safe when codebook contains no -128 (0x80) bytes: (~b & 0x7F) + 1 cannot carry into bit 7.
++        out_w   = ((wv_raw & 0x7F7F7F7Fu) + neg) ^ (wv_raw & 0x80808080u);
++        out_neg = 0u;
++    } else {
++        out_w   = wv_raw;
++        out_neg = neg;
++    }
++}
++
++template <int NV, bool EXACT_SWAR>
++static __device__ __forceinline__ void tb_mma_k32(
++        uint32_t                      (&s_a_warp)[32][9],
++        const uint32_t * __restrict__ s_y,
++        uint32_t                      k_word_base,
++        uint32_t                      cnt,
++        const uint32_t                (&w8)[8],
++        const uint32_t                (&n8)[8],
++        int32_t                       (&d)[2][NV / 8][4]) {
++    constexpr int      N_TILES_N     = NV / 8;
++    constexpr uint32_t Y_SMEM_STRIDE = 145u;
++
++    const uint32_t lane  = threadIdx.x & 31u;
++    const uint32_t group = lane >> 2;
++    const uint32_t tid4  = lane & 3u;
++
++    #pragma unroll
++    for (int i = 0; i < 8; ++i) {
++        s_a_warp[lane][i] = w8[i];
++    }
++    __syncwarp();
++
++    uint32_t b0[N_TILES_N];
++    uint32_t b1[N_TILES_N];
++    #pragma unroll
++    for (int nt = 0; nt < N_TILES_N; ++nt) {
++        if (static_cast<uint32_t>(nt * 8) < cnt) {
++            const uint32_t y_row = static_cast<uint32_t>(nt * 8) + group;
++            b0[nt] = s_y[y_row * Y_SMEM_STRIDE + k_word_base + tid4];
++            b1[nt] = s_y[y_row * Y_SMEM_STRIDE + k_word_base + tid4 + 4u];
++        } else {
++            b0[nt] = 0u;
++            b1[nt] = 0u;
++        }
++    }
++
++    #pragma unroll
++    for (int mt = 0; mt < 2; ++mt) {
++        const uint32_t m0 = static_cast<uint32_t>(mt * 16);
++        const uint32_t a0 = s_a_warp[m0 + group][tid4];
++        const uint32_t a1 = s_a_warp[m0 + group + 8u][tid4];
++        const uint32_t a2 = s_a_warp[m0 + group][tid4 + 4u];
++        const uint32_t a3 = s_a_warp[m0 + group + 8u][tid4 + 4u];
++        #pragma unroll
++        for (int nt = 0; nt < N_TILES_N; ++nt) {
++            if (static_cast<uint32_t>(nt * 8) < cnt) {
++                mma_m16n8k32_s8(d[mt][nt][0], d[mt][nt][1], d[mt][nt][2], d[mt][nt][3],
++                                a0, a1, a2, a3, b0[nt], b1[nt]);
++            }
++        }
++    }
++    __syncwarp();
++
++    if constexpr (!EXACT_SWAR) {
++        #pragma unroll
++        for (int i = 0; i < 8; ++i) {
++            s_a_warp[lane][i] = n8[i];
++        }
++        __syncwarp();
++
++        #pragma unroll
++        for (int mt = 0; mt < 2; ++mt) {
++            const uint32_t m0 = static_cast<uint32_t>(mt * 16);
++            const uint32_t a0 = s_a_warp[m0 + group][tid4];
++            const uint32_t a1 = s_a_warp[m0 + group + 8u][tid4];
++            const uint32_t a2 = s_a_warp[m0 + group][tid4 + 4u];
++            const uint32_t a3 = s_a_warp[m0 + group + 8u][tid4 + 4u];
++            #pragma unroll
++            for (int nt = 0; nt < N_TILES_N; ++nt) {
++                if (static_cast<uint32_t>(nt * 8) < cnt) {
++                    mma_m16n8k32_s8(d[mt][nt][0], d[mt][nt][1], d[mt][nt][2], d[mt][nt][3],
++                                    a0, a1, a2, a3, b0[nt], b1[nt]);
++                }
++            }
++        }
++        __syncwarp();
++    }
++}
++
++template <int RATE, int NV, bool EXACT_SWAR>
++static __device__ __forceinline__ void tb_tile_dot_mma(
++        const uint32_t * __restrict__ data_a,
++        uint32_t                      base,
++        uint32_t                      rate_rt,
++        uint32_t                      n_words_rt,
++        const uint32_t * __restrict__ s_codebook,
++        uint32_t                      (&s_a_warp)[32][9],
++        const uint32_t * __restrict__ s_y,
++        uint32_t                      cnt,
++        int32_t                       (&d)[2][NV / 8][4]) {
++    if constexpr (RATE == 4) {
++        constexpr uint32_t NW = 18u;
++        uint32_t w2    = __ldg(&data_a[base + 32u * (NW - 2u)]);
++        uint32_t w1    = __ldg(&data_a[base + 32u * (NW - 1u)]);
++        uint32_t w0    = __ldg(&data_a[base]);
++        uint32_t next0 = __ldg(&data_a[base + 32u * 1u]);
++        uint32_t next1 = __ldg(&data_a[base + 32u * 2u]);
++        for (uint32_t kw = 0u; kw < NW; ++kw) {
++            uint32_t w8[8];
++            uint32_t n8[8];
++            const uint32_t lo0 = tb_funnel_shift(w1, w0, 16u);
++            const uint32_t hi0 = tb_funnel_shift(w2, w1, 16u);
++            #pragma unroll
++            for (uint32_t i = 0u; i < 4u; ++i) {
++                tb_decode_word<EXACT_SWAR>(tb_funnel_shift(hi0, lo0, (3u - i) * 4u) & 0xFFFFu, s_codebook, w8[i], n8[i]);
++            }
++            #pragma unroll
++            for (uint32_t i = 0u; i < 4u; ++i) {
++                tb_decode_word<EXACT_SWAR>(tb_funnel_shift(w1, w0, (3u - i) * 4u) & 0xFFFFu, s_codebook, w8[4u + i], n8[4u + i]);
++            }
++            tb_mma_k32<NV, EXACT_SWAR>(s_a_warp, s_y, kw * 8u, cnt, w8, n8, d);
++            w2    = w1;
++            w1    = w0;
++            w0    = next0;
++            next0 = next1;
++            next1 = __ldg(&data_a[base + 32u * min(kw + 3u, NW - 1u)]);
++        }
++    } else if constexpr (RATE == 8) {
++        constexpr uint32_t NW = 36u;
++        uint32_t w1    = __ldg(&data_a[base + 32u * (NW - 1u)]);
++        uint32_t w0    = __ldg(&data_a[base]);
++        uint32_t next0 = __ldg(&data_a[base + 32u * 1u]);
++        for (uint32_t kw_pair = 0u; kw_pair < NW; kw_pair += 2u) {
++            uint32_t w8[8];
++            uint32_t n8[8];
++            tb_decode_word<EXACT_SWAR>(tb_funnel_shift(w1, w0, 24u) & 0xFFFFu, s_codebook, w8[0], n8[0]);
++            tb_decode_word<EXACT_SWAR>(tb_funnel_shift(w1, w0, 16u) & 0xFFFFu, s_codebook, w8[1], n8[1]);
++            tb_decode_word<EXACT_SWAR>(tb_funnel_shift(w1, w0,  8u) & 0xFFFFu, s_codebook, w8[2], n8[2]);
++            tb_decode_word<EXACT_SWAR>(w0 & 0xFFFFu,                           s_codebook, w8[3], n8[3]);
++            w1    = w0;
++            w0    = next0;
++            next0 = __ldg(&data_a[base + 32u * min(kw_pair + 2u, NW - 1u)]);
++
++            tb_decode_word<EXACT_SWAR>(tb_funnel_shift(w1, w0, 24u) & 0xFFFFu, s_codebook, w8[4], n8[4]);
++            tb_decode_word<EXACT_SWAR>(tb_funnel_shift(w1, w0, 16u) & 0xFFFFu, s_codebook, w8[5], n8[5]);
++            tb_decode_word<EXACT_SWAR>(tb_funnel_shift(w1, w0,  8u) & 0xFFFFu, s_codebook, w8[6], n8[6]);
++            tb_decode_word<EXACT_SWAR>(w0 & 0xFFFFu,                           s_codebook, w8[7], n8[7]);
++            w1    = w0;
++            w0    = next0;
++            next0 = __ldg(&data_a[base + 32u * min(kw_pair + 3u, NW - 1u)]);
++
++            tb_mma_k32<NV, EXACT_SWAR>(s_a_warp, s_y, kw_pair * 4u, cnt, w8, n8, d);
++        }
++    } else {
++        constexpr int  AHEAD   = 2;
++        const uint32_t rate    = (RATE > 0) ? static_cast<uint32_t>(RATE) : rate_rt;
++        const uint32_t n_words = (RATE > 0) ? ((144u * static_cast<uint32_t>(RATE) + 31u) >> 5) : n_words_rt;
++        const uint32_t lead    = (RATE > 0) ? ((static_cast<uint32_t>(RATE) & 1u) * 16u) : ((rate_rt & 1u) * 16u);
++
++        uint32_t w2 = __ldg(&data_a[base + 32u * (n_words - 2u)]);
++        uint32_t w1 = __ldg(&data_a[base + 32u * (n_words - 1u)]);
++        uint32_t w0 = __ldg(&data_a[base]);
++        uint32_t next[AHEAD];
++        #pragma unroll
++        for (int i = 0; i < AHEAD; ++i) {
++            next[i] = __ldg(&data_a[base + 32u * min(static_cast<uint32_t>(1 + i), n_words - 1u)]);
++        }
 +        uint32_t k   = 0u;
 +        uint32_t end = lead;
 +
-+        for (uint32_t t = 0u; t < 144u; t += 4u) {
-+            end += 4u * rate;
-+            if (end > 32u * (k + 1u)) {
-+                ++k;
-+                w2 = w1;
-+                w1 = w0;
-+                w0 = data_a[base + 32u * k];
-+            }
-+            const uint32_t shift = 32u * (k + 1u) - end;
-+            const uint32_t lo    = tb_funnel_shift(w1, w0, shift);
-+            const uint32_t hi    = tb_funnel_shift(w2, w1, shift);
-+
++        for (uint32_t t = 0u; t < 144u; t += 8u) {
++            uint32_t w8[8];
++            uint32_t n8[8];
 +            #pragma unroll
-+            for (uint32_t i = 0u; i < 4u; ++i) {
-+                uint32_t m = tb_funnel_shift(hi, lo, (3u - i) * rate) & 0xFFFFu;
-+                m ^= m >> 8;
-+                m  = (m * 0x88B5u) & 0xFFFFu;
-+                m ^= m >> 7;
-+                m  = (m * 0xDB2Du) & 0xFFFFu;
-+                m ^= m >> 9;
-+
-+                const uint32_t c   = s_codebook[m & 1023u];
-+                const uint32_t neg = (((m >> 10) & 0xFu) * 0x00204081u) & 0x01010101u;
-+                const int32_t  w   = static_cast<int32_t>(tb_rotr32(c, (m >> 14) * 8u) ^ (neg * 255u));
-+                const int32_t  y   = static_cast<int32_t>(data_y[y_off + 4u + tile * 144u + t + i]);
-+
-+                isum = tb_dp4a(w, y, isum);
-+                isum = tb_dp4a(static_cast<int32_t>(neg), y, isum);
++            for (uint32_t s = 0u; s < 2u; ++s) {
++                end += 4u * rate;
++                if (end > 32u * (k + 1u)) {
++                    ++k;
++                    w2 = w1;
++                    w1 = w0;
++                    w0 = next[0];
++                    #pragma unroll
++                    for (int i = 0; i + 1 < AHEAD; ++i) {
++                        next[i] = next[i + 1];
++                    }
++                    next[AHEAD - 1] = __ldg(&data_a[base + 32u * min(k + AHEAD, n_words - 1u)]);
++                }
++                const uint32_t shift = 32u * (k + 1u) - end;
++                const uint32_t lo    = tb_funnel_shift(w1, w0, shift);
++                const uint32_t hi    = tb_funnel_shift(w2, w1, shift);
++                #pragma unroll
++                for (uint32_t i = 0u; i < 4u; ++i) {
++                    tb_decode_word<EXACT_SWAR>(
++                        tb_funnel_shift(hi, lo, (3u - i) * rate) & 0xFFFFu, s_codebook, w8[s * 4u + i], n8[s * 4u + i]);
++                }
 +            }
++            tb_mma_k32<NV, EXACT_SWAR>(s_a_warp, s_y, t, cnt, w8, n8, d);
 +        }
-+        sum += static_cast<float>(isum) * __uint_as_float(data_y[y_off + tile]);
-+        base += 32u * n_words;
++    }
++}
++
++template <int NV, uint32_t HEAD_WORDS>
++static __global__ void mul_mat_id_tb_grouped_mma_kernel(
++        const uint32_t * __restrict__ data_a,
++        const uint32_t * __restrict__ data_y,
++        const int32_t  * __restrict__ sorted_pairs,
++        const tb_chunk * __restrict__ chunks,
++        const int32_t  * __restrict__ data_index,
++        const float    * __restrict__ data_scale,
++        const uint32_t * __restrict__ data_codebook,
++        float          * __restrict__ data_d,
++        const uint32_t                n_rows,
++        const uint32_t                n_tiles,
++        const uint32_t                n_used,
++        const uint32_t                y_stride_used,
++        const uint32_t                y_stride_token,
++        const uint32_t                d_stride_used,
++        const uint32_t                d_stride_token) {
++    const tb_chunk ch  = chunks[blockIdx.y];
++    const uint32_t cnt = ch.count;
++    if (cnt == 0u) {
++        return;
 +    }
 +
-+    data_d[d_off + row] = sum * data_scale[static_cast<size_t>(a) * n_rows + row];
++    constexpr int      ROWS          = 64;
++    constexpr int      N_TILES_N     = NV / 8;
++    constexpr uint32_t Y_SMEM_STRIDE = 145u;
++
++    __shared__ uint32_t s_codebook[1024];
++    __shared__ uint32_t s_has_m128;
++    __shared__ uint32_t s_y[NV * Y_SMEM_STRIDE];
++    __shared__ float    s_ys[NV];
++    __shared__ uint64_t s_yoff[NV];
++    __shared__ uint64_t s_doff[NV];
++    __shared__ uint32_t s_a[2][32][9];
++
++    const uint32_t local = threadIdx.x;
++    const uint32_t warp  = local >> 5;
++    const uint32_t lane  = local & 31u;
++    const uint32_t group = lane >> 2;
++    const uint32_t tid4  = lane & 3u;
++
++    if (local == 0u) {
++        s_has_m128 = 0u;
++    }
++    __syncthreads();
++
++    uint32_t local_m128 = 0u;
++    for (uint32_t i = local; i < 1024u; i += ROWS) {
++        const uint32_t val = data_codebook[i];
++        s_codebook[i] = val;
++        local_m128 |= tb_word_has_m128(val);
++    }
++    if (local_m128 != 0u) {
++        atomicOr(&s_has_m128, 1u);
++    }
++    if (local < NV) {
++        if (local < cnt) {
++            const uint32_t pair  = static_cast<uint32_t>(sorted_pairs[ch.start + local]);
++            const uint32_t token = pair / n_used;
++            const uint32_t used  = pair - token * n_used;
++            s_yoff[local] = static_cast<uint64_t>(token) * y_stride_token +
++                            static_cast<uint64_t>(used) * y_stride_used;
++            s_doff[local] = static_cast<uint64_t>(token) * d_stride_token +
++                            static_cast<uint64_t>(used) * d_stride_used;
++        } else {
++            s_yoff[local] = 0u;
++            s_doff[local] = 0u;
++        }
++    }
++    __syncthreads();
++
++    const bool     exact_swar = (s_has_m128 == 0u);
++    const uint32_t row_dec    = blockIdx.x * static_cast<uint32_t>(ROWS) + warp * 32u + lane;
++    const uint32_t r_dec      = (row_dec < n_rows) ? row_dec : (n_rows - 1u);
++    const uint32_t a          = ch.expert;
++
++    const uint32_t rate    = static_cast<uint32_t>(data_index[2*a + 1]);
++    const uint32_t n_words = (144u * rate + 31u) >> 5;
++
++    uint32_t base = static_cast<uint32_t>(data_index[2*a]) +
++                    (r_dec / 32u) * n_tiles * 32u * n_words + (r_dec & 31u);
++
++    float sum[2][N_TILES_N][4];
++    #pragma unroll
++    for (int mt = 0; mt < 2; ++mt) {
++        #pragma unroll
++        for (int nt = 0; nt < N_TILES_N; ++nt) {
++            #pragma unroll
++            for (int e = 0; e < 4; ++e) {
++                sum[mt][nt][e] = 0.0f;
++            }
++        }
++    }
++
++    for (uint32_t tile = 0u; tile < n_tiles; ++tile) {
++        for (uint32_t idx = local; idx < static_cast<uint32_t>(NV * 144); idx += ROWS) {
++            const uint32_t v = idx / 144u;
++            const uint32_t w = idx - v * 144u;
++            s_y[v * Y_SMEM_STRIDE + w] = (v < cnt) ? __ldg(&data_y[s_yoff[v] + HEAD_WORDS + tile * 144u + w]) : 0u;
++        }
++        if (local < NV) {
++            s_ys[local] = (local < cnt) ? __uint_as_float(__ldg(&data_y[s_yoff[local] + tile])) : 0.0f;
++        }
++        __syncthreads();
++
++        int32_t d[2][N_TILES_N][4];
++        #pragma unroll
++        for (int mt = 0; mt < 2; ++mt) {
++            #pragma unroll
++            for (int nt = 0; nt < N_TILES_N; ++nt) {
++                #pragma unroll
++                for (int e = 0; e < 4; ++e) {
++                    d[mt][nt][e] = 0;
++                }
++            }
++        }
++
++        if (exact_swar) {
++            switch (rate) {
++                case 4u: tb_tile_dot_mma<4, NV, true>(data_a, base, 4u, 18u, s_codebook, s_a[warp], s_y, cnt, d); break;
++                case 5u: tb_tile_dot_mma<5, NV, true>(data_a, base, 5u, 23u, s_codebook, s_a[warp], s_y, cnt, d); break;
++                case 6u: tb_tile_dot_mma<6, NV, true>(data_a, base, 6u, 27u, s_codebook, s_a[warp], s_y, cnt, d); break;
++                case 7u: tb_tile_dot_mma<7, NV, true>(data_a, base, 7u, 32u, s_codebook, s_a[warp], s_y, cnt, d); break;
++                case 8u: tb_tile_dot_mma<8, NV, true>(data_a, base, 8u, 36u, s_codebook, s_a[warp], s_y, cnt, d); break;
++                default: tb_tile_dot_mma<0, NV, true>(data_a, base, rate, n_words, s_codebook, s_a[warp], s_y, cnt, d); break;
++            }
++        } else {
++            // Exact 2-pass MMA fallback when codebook contains -128 (0x80).
++            tb_tile_dot_mma<0, NV, false>(data_a, base, rate, n_words, s_codebook, s_a[warp], s_y, cnt, d);
++        }
++
++        #pragma unroll
++        for (int nt = 0; nt < N_TILES_N; ++nt) {
++            const float ys0 = s_ys[nt * 8 + 2 * tid4];
++            const float ys1 = s_ys[nt * 8 + 2 * tid4 + 1];
++            #pragma unroll
++            for (int mt = 0; mt < 2; ++mt) {
++                sum[mt][nt][0] += static_cast<float>(d[mt][nt][0]) * ys0;
++                sum[mt][nt][1] += static_cast<float>(d[mt][nt][1]) * ys1;
++                sum[mt][nt][2] += static_cast<float>(d[mt][nt][2]) * ys0;
++                sum[mt][nt][3] += static_cast<float>(d[mt][nt][3]) * ys1;
++            }
++        }
++        base += 32u * n_words;
++        __syncthreads();
++    }
++
++    const uint32_t row_base = blockIdx.x * static_cast<uint32_t>(ROWS) + warp * 32u;
++    const size_t   sc_base  = static_cast<size_t>(a) * n_rows;
++    #pragma unroll
++    for (int mt = 0; mt < 2; ++mt) {
++        const uint32_t row0 = row_base + static_cast<uint32_t>(mt * 16) + group;
++        const uint32_t row1 = row0 + 8u;
++        const float sc0 = (row0 < n_rows) ? data_scale[sc_base + row0] : 0.0f;
++        const float sc1 = (row1 < n_rows) ? data_scale[sc_base + row1] : 0.0f;
++        #pragma unroll
++        for (int nt = 0; nt < N_TILES_N; ++nt) {
++            const uint32_t v0 = static_cast<uint32_t>(nt * 8) + 2u * tid4;
++            const uint32_t v1 = v0 + 1u;
++            if (v0 < cnt) {
++                if (row0 < n_rows) data_d[s_doff[v0] + row0] = sum[mt][nt][0] * sc0;
++                if (row1 < n_rows) data_d[s_doff[v0] + row1] = sum[mt][nt][2] * sc1;
++            }
++            if (v1 < cnt) {
++                if (row0 < n_rows) data_d[s_doff[v1] + row0] = sum[mt][nt][1] * sc0;
++                if (row1 < n_rows) data_d[s_doff[v1] + row1] = sum[mt][nt][3] * sc1;
++            }
++        }
++    }
 +}
 +
 +// ---------------------------------------------------------------------------
 +// 3. 3/4/5-bit normal-float matmul (ggml_inkling2_nf)
++//    Shared-memory pair LUT, 4-bit fast path, SPLIT for decode, NV=8/4 reuse for prefill.
 +// ---------------------------------------------------------------------------
-+template <int BITS, int GROUP, int SPLIT>
++template <int BITS, int GROUP, int ROWS, int SPLIT>
 +static __global__ void inkling2_nf_kernel(
 +        const uint32_t * __restrict__ data_a,
 +        const uint32_t * __restrict__ data_table,
@@ -815,14 +1570,20 @@ index 0000000..6612243
 +        const uint32_t                n_vecs,
 +        const uint32_t                n_groups,
 +        const uint32_t                y_stride) {
-+    constexpr int ROWS    = 64;
-+    constexpr int TABLE   = (BITS == 3) ? 0 : (BITS == 4) ? 64 : 320;
-+    constexpr int N_WORDS = 16 + GROUP * BITS;
-+    constexpr uint32_t MASK = (1u << (2 * BITS)) - 1u;
++    constexpr int TABLE_OFF  = (BITS == 3) ? 0 : (BITS == 4) ? 64 : 320;
++    constexpr int TABLE_SIZE = 1 << (2 * BITS);
++    constexpr int N_WORDS    = 16 + GROUP * BITS;
++    constexpr int WG         = ROWS * SPLIT;
 +
-+    __shared__ float partial[SPLIT * ROWS];
++    __shared__ uint32_t s_table[TABLE_SIZE];
++    __shared__ float    partial[SPLIT * ROWS];
 +
-+    const uint32_t local     = threadIdx.x;
++    const uint32_t local = threadIdx.x;
++    for (uint32_t i = local; i < TABLE_SIZE; i += WG) {
++        s_table[i] = data_table[TABLE_OFF + i];
++    }
++    __syncthreads();
++
 +    const uint32_t part      = (SPLIT > 1) ? (local / ROWS) : 0u;
 +    const uint32_t row_local = (SPLIT > 1) ? (local % ROWS) : local;
 +    const uint32_t row       = blockIdx.y * ROWS + row_local;
@@ -847,30 +1608,38 @@ index 0000000..6612243
 +            uint32_t w[BITS + 1];
 +            #pragma unroll
 +            for (uint32_t j = 0; j < BITS; ++j) {
-+                w[j] = group_ptr[16u + (u * BITS + j) * 32u + lane];
++                w[j] = __ldg(&group_ptr[16u + (u * BITS + j) * 32u + lane]);
 +            }
 +            w[BITS] = 0u;
 +
 +            #pragma unroll
 +            for (uint32_t i = 0; i < 8; ++i) {
 +                uint32_t pair[2];
-+                #pragma unroll
-+                for (uint32_t j = 0; j < 2; ++j) {
-+                    const uint32_t pos = (2u * i + j) * 2u * BITS;
-+                    const uint32_t s   = pos & 31u;
-+                    const uint32_t idx = pos >> 5;
-+                    uint32_t code = w[idx] >> s;
-+                    if (s + 2u * BITS > 32u) {
-+                        code |= w[idx + 1u] << (32u - s);
++                if constexpr (BITS == 4) {
++                    const uint32_t wi = w[i >> 1];
++                    const uint32_t sh = (i & 1u) * 16u;
++                    pair[0] = s_table[(wi >> sh) & 0xFFu];
++                    pair[1] = s_table[(wi >> (sh + 8u)) & 0xFFu];
++                } else {
++                    constexpr uint32_t MASK = (1u << (2 * BITS)) - 1u;
++                    #pragma unroll
++                    for (uint32_t j = 0; j < 2; ++j) {
++                        const uint32_t pos = (2u * i + j) * 2u * BITS;
++                        const uint32_t s   = pos & 31u;
++                        const uint32_t idx = pos >> 5;
++                        uint32_t code = w[idx] >> s;
++                        if (s + 2u * BITS > 32u) {
++                            code |= w[idx + 1u] << (32u - s);
++                        }
++                        pair[j] = s_table[code & MASK];
 +                    }
-+                    pair[j] = data_table[TABLE + (code & MASK)];
 +                }
 +                const int32_t c = static_cast<int32_t>(pair[0] | (pair[1] << 16));
-+                const int32_t y = static_cast<int32_t>(data_y[y_off + y_scales + (g * GROUP + u * 32u) / 4u + i]);
++                const int32_t y = static_cast<int32_t>(__ldg(&data_y[y_off + y_scales + (g * GROUP + u * 32u) / 4u + i]));
 +                isum = tb_dp4a(c, y, isum);
 +            }
 +        }
-+        sum += static_cast<float>(isum) * scale * __uint_as_float(data_y[y_off + (g * GROUP) / 128u]);
++        sum += static_cast<float>(isum) * scale * __uint_as_float(__ldg(&data_y[y_off + (g * GROUP) / 128u]));
 +    }
 +
 +    if (SPLIT > 1) {
@@ -888,6 +1657,313 @@ index 0000000..6612243
 +    if (valid && vec < n_vecs) {
 +        const float norm = __uint_as_float(data_table[1344 + BITS - 3]);
 +        data_d[static_cast<uint64_t>(vec) * n_rows + r] = sum * norm;
++    }
++}
++
++template <int BITS, int GROUP, int ROWS, int NV>
++static __global__ void inkling2_nf_mv_kernel(
++        const uint32_t * __restrict__ data_a,
++        const uint32_t * __restrict__ data_table,
++        const uint32_t * __restrict__ data_y,
++        float          * __restrict__ data_d,
++        const uint32_t                n_rows,
++        const uint32_t                n_vecs,
++        const uint32_t                n_groups,
++        const uint32_t                y_stride) {
++    constexpr int TABLE_OFF  = (BITS == 3) ? 0 : (BITS == 4) ? 64 : 320;
++    constexpr int TABLE_SIZE = 1 << (2 * BITS);
++    constexpr int N_WORDS    = 16 + GROUP * BITS;
++    constexpr int G_YWORDS   = GROUP / 4;
++
++    __shared__ uint32_t s_table[TABLE_SIZE];
++    __shared__ uint32_t s_y[NV * G_YWORDS];
++    __shared__ float    s_ys[NV];
++
++    const uint32_t local = threadIdx.x;
++    for (uint32_t i = local; i < TABLE_SIZE; i += ROWS) {
++        s_table[i] = data_table[TABLE_OFF + i];
++    }
++    __syncthreads();
++
++    const uint32_t vec0     = blockIdx.x * NV;
++    const uint32_t cnt      = min(static_cast<uint32_t>(NV), n_vecs - vec0);
++    const uint32_t row      = blockIdx.y * ROWS + local;
++    const bool     valid    = row < n_rows;
++    const uint32_t r        = valid ? row : (n_rows - 1u);
++    const uint32_t lane     = r & 31u;
++    const uint64_t base     = static_cast<uint64_t>(r / 32u) * n_groups * N_WORDS;
++    const uint32_t y_scales = (n_groups * GROUP) / 128u;
++
++    float sum[NV];
++    #pragma unroll
++    for (int v = 0; v < NV; ++v) {
++        sum[v] = 0.0f;
++    }
++
++    for (uint32_t g = 0u; g < n_groups; ++g) {
++        const uint32_t y_gword = (g * GROUP) / 4u;
++        const uint32_t y_scidx = (g * GROUP) / 128u;
++        for (uint32_t idx = local; idx < static_cast<uint32_t>(NV * G_YWORDS); idx += ROWS) {
++            const uint32_t v = idx / G_YWORDS;
++            const uint32_t k = idx - v * G_YWORDS;
++            s_y[idx] = (v < cnt) ? __ldg(&data_y[static_cast<uint64_t>(vec0 + v) * y_stride + y_scales + y_gword + k]) : 0u;
++        }
++        if (local < NV) {
++            s_ys[local] = (local < cnt)
++                              ? __uint_as_float(__ldg(&data_y[static_cast<uint64_t>(vec0 + local) * y_stride + y_scidx]))
++                              : 0.0f;
++        }
++        __syncthreads();
++
++        const uint32_t * group_ptr = data_a + base + static_cast<uint64_t>(g) * N_WORDS;
++        const float      scale     = __half2float(reinterpret_cast<const half *>(group_ptr)[lane]);
++        int32_t isum[NV];
++        #pragma unroll
++        for (int v = 0; v < NV; ++v) {
++            isum[v] = 0;
++        }
++
++        #pragma unroll
++        for (uint32_t u = 0; u < GROUP / 32; ++u) {
++            uint32_t w[BITS + 1];
++            #pragma unroll
++            for (uint32_t j = 0; j < BITS; ++j) {
++                w[j] = __ldg(&group_ptr[16u + (u * BITS + j) * 32u + lane]);
++            }
++            w[BITS] = 0u;
++
++            #pragma unroll
++            for (uint32_t i = 0; i < 8; ++i) {
++                uint32_t pair[2];
++                if constexpr (BITS == 4) {
++                    const uint32_t wi = w[i >> 1];
++                    const uint32_t sh = (i & 1u) * 16u;
++                    pair[0] = s_table[(wi >> sh) & 0xFFu];
++                    pair[1] = s_table[(wi >> (sh + 8u)) & 0xFFu];
++                } else {
++                    constexpr uint32_t MASK = (1u << (2 * BITS)) - 1u;
++                    #pragma unroll
++                    for (uint32_t j = 0; j < 2; ++j) {
++                        const uint32_t pos = (2u * i + j) * 2u * BITS;
++                        const uint32_t s   = pos & 31u;
++                        const uint32_t idx = pos >> 5;
++                        uint32_t code = w[idx] >> s;
++                        if (s + 2u * BITS > 32u) {
++                            code |= w[idx + 1u] << (32u - s);
++                        }
++                        pair[j] = s_table[code & MASK];
++                    }
++                }
++                const int32_t  c     = static_cast<int32_t>(pair[0] | (pair[1] << 16));
++                const uint32_t y_col = u * 8u + i;
++                #pragma unroll
++                for (int v = 0; v < NV; ++v) {
++                    isum[v] = tb_dp4a(c, static_cast<int32_t>(s_y[v * G_YWORDS + y_col]), isum[v]);
++                }
++            }
++        }
++        #pragma unroll
++        for (int v = 0; v < NV; ++v) {
++            sum[v] += static_cast<float>(isum[v]) * scale * s_ys[v];
++        }
++        __syncthreads();
++    }
++
++    if (valid) {
++        const float norm = __uint_as_float(data_table[1344 + BITS - 3]);
++        for (uint32_t v = 0u; v < cnt; ++v) {
++            data_d[static_cast<uint64_t>(vec0 + v) * n_rows + r] = sum[v] * norm;
++        }
++    }
++}
++
++template <int BITS, int GROUP>
++static __global__ void inkling2_nf_mma_kernel(
++        const uint32_t * __restrict__ data_a,
++        const uint32_t * __restrict__ data_table,
++        const uint32_t * __restrict__ data_y,
++        float          * __restrict__ data_d,
++        const uint32_t                n_rows,
++        const uint32_t                n_vecs,
++        const uint32_t                n_groups,
++        const uint32_t                y_stride) {
++    constexpr int TABLE_OFF     = (BITS == 3) ? 0 : (BITS == 4) ? 64 : 320;
++    constexpr int TABLE_SIZE    = 1 << (2 * BITS);
++    constexpr int N_WORDS       = 16 + GROUP * BITS;
++    constexpr int G_YWORDS      = GROUP / 4;
++    constexpr int Y_SMEM_STRIDE = G_YWORDS + 1;
++    constexpr int U_STEPS       = GROUP / 32;
++
++    __shared__ uint32_t s_table[TABLE_SIZE];
++    __shared__ uint32_t s_y[32 * Y_SMEM_STRIDE];
++    __shared__ float    s_ys[32];
++    __shared__ uint32_t s_a[2][2][32][9];
++    __shared__ float    s_row_sc[2][32];
++
++    const uint32_t tid     = threadIdx.x;
++    const uint32_t warp_id = tid >> 5;
++    const uint32_t lane    = tid & 31u;
++    const uint32_t warp_m  = warp_id >> 1;
++    const uint32_t warp_n  = warp_id & 1u;
++    const uint32_t group   = lane >> 2;
++    const uint32_t tid4    = lane & 3u;
++
++    for (uint32_t i = tid; i < TABLE_SIZE; i += 128u) {
++        s_table[i] = data_table[TABLE_OFF + i];
++    }
++    __syncthreads();
++
++    const uint32_t row_dec  = blockIdx.y * 64u + warp_m * 32u + lane;
++    const uint32_t r_dec    = (row_dec < n_rows) ? row_dec : (n_rows - 1u);
++    const uint32_t lane_dec = r_dec & 31u;
++    const uint64_t base_dec = static_cast<uint64_t>(r_dec / 32u) * n_groups * N_WORDS;
++
++    const uint32_t vec0     = blockIdx.x * 32u;
++    const uint32_t cnt      = min(32u, n_vecs - vec0);
++    const uint32_t y_scales = (n_groups * GROUP) / 128u;
++
++    float sum[2][2][4];
++    #pragma unroll
++    for (int mt = 0; mt < 2; ++mt) {
++        #pragma unroll
++        for (int nt = 0; nt < 2; ++nt) {
++            #pragma unroll
++            for (int e = 0; e < 4; ++e) {
++                sum[mt][nt][e] = 0.0f;
++            }
++        }
++    }
++
++    for (uint32_t g = 0u; g < n_groups; ++g) {
++        const uint32_t y_gword = (g * GROUP) / 4u;
++        const uint32_t y_scidx = (g * GROUP) / 128u;
++        for (uint32_t idx = tid; idx < static_cast<uint32_t>(32 * G_YWORDS); idx += 128u) {
++            const uint32_t v = idx / static_cast<uint32_t>(G_YWORDS);
++            const uint32_t k = idx - v * static_cast<uint32_t>(G_YWORDS);
++            s_y[v * Y_SMEM_STRIDE + k] = (v < cnt)
++                ? __ldg(&data_y[static_cast<uint64_t>(vec0 + v) * y_stride + y_scales + y_gword + k])
++                : 0u;
++        }
++        if (tid < 32u) {
++            s_ys[tid] = (tid < cnt)
++                ? __uint_as_float(__ldg(&data_y[static_cast<uint64_t>(vec0 + tid) * y_stride + y_scidx]))
++                : 0.0f;
++        }
++        const uint32_t * group_ptr = data_a + base_dec + static_cast<uint64_t>(g) * N_WORDS;
++        if (warp_n == 0u) {
++            s_row_sc[warp_m][lane] = __half2float(reinterpret_cast<const half *>(group_ptr)[lane_dec]);
++        }
++        __syncthreads();
++
++        int32_t d[2][2][4];
++        #pragma unroll
++        for (int mt = 0; mt < 2; ++mt) {
++            #pragma unroll
++            for (int nt = 0; nt < 2; ++nt) {
++                #pragma unroll
++                for (int e = 0; e < 4; ++e) {
++                    d[mt][nt][e] = 0;
++                }
++            }
++        }
++
++        #pragma unroll
++        for (uint32_t u_pair = 0u; u_pair < static_cast<uint32_t>(U_STEPS); u_pair += 2u) {
++            const uint32_t u = u_pair + warp_n;
++            uint32_t w[BITS + 1];
++            #pragma unroll
++            for (uint32_t j = 0u; j < static_cast<uint32_t>(BITS); ++j) {
++                w[j] = __ldg(&group_ptr[16u + (u * static_cast<uint32_t>(BITS) + j) * 32u + lane_dec]);
++            }
++            w[BITS] = 0u;
++
++            #pragma unroll
++            for (uint32_t i = 0u; i < 8u; ++i) {
++                uint32_t pair[2];
++                if constexpr (BITS == 4) {
++                    const uint32_t wi = w[i >> 1];
++                    const uint32_t sh = (i & 1u) * 16u;
++                    pair[0] = s_table[(wi >> sh) & 0xFFu];
++                    pair[1] = s_table[(wi >> (sh + 8u)) & 0xFFu];
++                } else {
++                    constexpr uint32_t MASK = (1u << (2 * BITS)) - 1u;
++                    #pragma unroll
++                    for (uint32_t j = 0u; j < 2u; ++j) {
++                        const uint32_t pos = (2u * i + j) * 2u * static_cast<uint32_t>(BITS);
++                        const uint32_t s   = pos & 31u;
++                        const uint32_t idx = pos >> 5;
++                        uint32_t code = w[idx] >> s;
++                        if (s + 2u * static_cast<uint32_t>(BITS) > 32u) {
++                            code |= w[idx + 1u] << (32u - s);
++                        }
++                        pair[j] = s_table[code & MASK];
++                    }
++                }
++                s_a[warp_m][warp_n][lane][i] = pair[0] | (pair[1] << 16);
++            }
++            __syncthreads();
++
++            #pragma unroll
++            for (uint32_t sub = 0u; sub < 2u; ++sub) {
++                const uint32_t k_base = (u_pair + sub) * 8u;
++                uint32_t b0[2];
++                uint32_t b1[2];
++                #pragma unroll
++                for (uint32_t nt = 0u; nt < 2u; ++nt) {
++                    const uint32_t y_row = warp_n * 16u + nt * 8u + group;
++                    b0[nt] = s_y[y_row * Y_SMEM_STRIDE + k_base + tid4];
++                    b1[nt] = s_y[y_row * Y_SMEM_STRIDE + k_base + tid4 + 4u];
++                }
++                #pragma unroll
++                for (uint32_t mt = 0u; mt < 2u; ++mt) {
++                    const uint32_t m0 = mt * 16u;
++                    const uint32_t a0 = s_a[warp_m][sub][m0 + group][tid4];
++                    const uint32_t a1 = s_a[warp_m][sub][m0 + group + 8u][tid4];
++                    const uint32_t a2 = s_a[warp_m][sub][m0 + group][tid4 + 4u];
++                    const uint32_t a3 = s_a[warp_m][sub][m0 + group + 8u][tid4 + 4u];
++                    mma_m16n8k32_s8(d[mt][0][0], d[mt][0][1], d[mt][0][2], d[mt][0][3], a0, a1, a2, a3, b0[0], b1[0]);
++                    mma_m16n8k32_s8(d[mt][1][0], d[mt][1][1], d[mt][1][2], d[mt][1][3], a0, a1, a2, a3, b0[1], b1[1]);
++                }
++            }
++            __syncthreads();
++        }
++
++        #pragma unroll
++        for (int mt = 0; mt < 2; ++mt) {
++            const float sc0 = s_row_sc[warp_m][mt * 16 + group];
++            const float sc1 = s_row_sc[warp_m][mt * 16 + group + 8];
++            #pragma unroll
++            for (int nt = 0; nt < 2; ++nt) {
++                const float ys0 = s_ys[warp_n * 16 + nt * 8 + 2 * tid4];
++                const float ys1 = s_ys[warp_n * 16 + nt * 8 + 2 * tid4 + 1];
++                sum[mt][nt][0] += static_cast<float>(d[mt][nt][0]) * sc0 * ys0;
++                sum[mt][nt][1] += static_cast<float>(d[mt][nt][1]) * sc0 * ys1;
++                sum[mt][nt][2] += static_cast<float>(d[mt][nt][2]) * sc1 * ys0;
++                sum[mt][nt][3] += static_cast<float>(d[mt][nt][3]) * sc1 * ys1;
++            }
++        }
++        __syncthreads();
++    }
++
++    const float    norm     = __uint_as_float(data_table[1344 + BITS - 3]);
++    const uint32_t row_base = blockIdx.y * 64u + warp_m * 32u;
++    #pragma unroll
++    for (int mt = 0; mt < 2; ++mt) {
++        const uint32_t row0 = row_base + static_cast<uint32_t>(mt * 16) + group;
++        const uint32_t row1 = row0 + 8u;
++        #pragma unroll
++        for (int nt = 0; nt < 2; ++nt) {
++            const uint32_t v0 = warp_n * 16u + static_cast<uint32_t>(nt * 8) + 2u * tid4;
++            const uint32_t v1 = v0 + 1u;
++            if (v0 < cnt) {
++                if (row0 < n_rows) data_d[static_cast<uint64_t>(vec0 + v0) * n_rows + row0] = sum[mt][nt][0] * norm;
++                if (row1 < n_rows) data_d[static_cast<uint64_t>(vec0 + v0) * n_rows + row1] = sum[mt][nt][2] * norm;
++            }
++            if (v1 < cnt) {
++                if (row0 < n_rows) data_d[static_cast<uint64_t>(vec0 + v1) * n_rows + row0] = sum[mt][nt][1] * norm;
++                if (row1 < n_rows) data_d[static_cast<uint64_t>(vec0 + v1) * n_rows + row1] = sum[mt][nt][3] * norm;
++            }
++        }
 +    }
 +}
 +
@@ -965,32 +2041,38 @@ index 0000000..6612243
 +    const ggml_tensor * rot_sign = dst->src[6];
 +    const ggml_tensor * rot_q    = dst->src[7];
 +
-+    const uint32_t n_rows   = static_cast<uint32_t>(dst->ne[0]);
-+    const uint32_t n_used   = static_cast<uint32_t>(ids->ne[0]);
-+    const uint32_t n_tokens = static_cast<uint32_t>(ids->ne[1]);
-+    const uint32_t n_cols   = static_cast<uint32_t>(b->ne[0]);
-+    const uint32_t n_b      = static_cast<uint32_t>(b->ne[1]);
-+    const uint32_t n_tiles  = n_cols / 576u;
++    const uint32_t n_rows    = static_cast<uint32_t>(dst->ne[0]);
++    const uint32_t n_used    = static_cast<uint32_t>(ids->ne[0]);
++    const uint32_t n_tokens  = static_cast<uint32_t>(ids->ne[1]);
++    const uint32_t n_experts = static_cast<uint32_t>(index->ne[1]);
++    const uint32_t n_cols    = static_cast<uint32_t>(b->ne[0]);
++    const uint32_t n_b       = static_cast<uint32_t>(b->ne[1]);
++    const uint32_t n_tiles   = n_cols / 576u;
 +
-+    const uint32_t y_stride = 4u + n_cols / 4u;
++    const uint32_t y_stride = kTbHeadWords + n_cols / 4u;
 +    ggml_cuda_pool_alloc<uint32_t> y_buf(ctx.pool(), static_cast<size_t>(y_stride) * n_b * n_tokens);
 +
-+    const float norm = 1.0f / std::sqrt(static_cast<float>(n_cols / 9u));
-+    const uint32_t n_vecs = n_b * n_tokens;
++    const float    norm           = 1.0f / std::sqrt(static_cast<float>(n_cols / 9u));
++    const uint32_t n_vecs         = n_b * n_tokens;
 +    const uint32_t b_stride_used  = static_cast<uint32_t>(b->nb[1] / sizeof(float));
 +    const uint32_t b_stride_token = static_cast<uint32_t>(b->nb[2] / sizeof(float));
++    const uint32_t ids_stride     = static_cast<uint32_t>(ids->nb[1] / sizeof(int32_t));
++    const uint32_t y_stride_used  = (n_b == 1u) ? 0u : y_stride;
++    const uint32_t y_stride_token = n_b * y_stride;
++    const uint32_t d_stride_used  = static_cast<uint32_t>(dst->nb[1] / sizeof(float));
++    const uint32_t d_stride_token = static_cast<uint32_t>(dst->nb[2] / sizeof(float));
 +    cudaStream_t stream = ctx.stream();
 +
 +    if (n_cols == 576u) {
-+        mul_mat_id_tb_rot_kernel<576, 9, 576, 4><<<n_vecs, 256, 0, stream>>>(
++        mul_mat_id_tb_rot_kernel<576, 9, 576, 1, kTbHeadWords><<<n_vecs, 256, 0, stream>>>(
 +            (const float *) b->data, (const float *) rot_sign->data, (const float *) rot_q->data,
 +            y_buf.get(), n_b, b_stride_used, b_stride_token, y_stride, norm);
 +    } else if (n_cols == 1152u) {
-+        mul_mat_id_tb_rot_kernel<1152, 9, 576, 4><<<n_vecs, 256, 0, stream>>>(
++        mul_mat_id_tb_rot_kernel<1152, 9, 576, 2, kTbHeadWords><<<n_vecs, 256, 0, stream>>>(
 +            (const float *) b->data, (const float *) rot_sign->data, (const float *) rot_q->data,
 +            y_buf.get(), n_b, b_stride_used, b_stride_token, y_stride, norm);
 +    } else if (n_cols == 2304u) {
-+        mul_mat_id_tb_rot_kernel<2304, 9, 576, 4><<<n_vecs, 256, 0, stream>>>(
++        mul_mat_id_tb_rot_kernel<2304, 9, 576, 4, kTbHeadWords><<<n_vecs, 256, 0, stream>>>(
 +            (const float *) b->data, (const float *) rot_sign->data, (const float *) rot_q->data,
 +            y_buf.get(), n_b, b_stride_used, b_stride_token, y_stride, norm);
 +    } else {
@@ -998,25 +2080,83 @@ index 0000000..6612243
 +    }
 +
 +    constexpr uint32_t ROWS = 64u;
-+    const dim3 grid((n_rows + ROWS - 1u) / ROWS, n_used * n_tokens, 1u);
-+    const dim3 block(ROWS, 1u, 1u);
++    const uint32_t n_pairs     = n_used * n_tokens;
++    const bool     use_grouped = (n_experts <= 256u) && ((n_experts == 1u && n_tokens >= 2u) || n_tokens >= 16u);
 +
-+    mul_mat_id_tb_kernel<ROWS><<<grid, block, 0, stream>>>(
-+        (const uint32_t *) data->data,
-+        y_buf.get(),
-+        (const int32_t *) ids->data,
-+        (const int32_t *) index->data,
-+        (const float *) scale->data,
-+        (const uint32_t *) codebook->data,
-+        (float *) dst->data,
-+        n_rows,
-+        n_tiles,
-+        n_used,
-+        static_cast<uint32_t>(ids->nb[1] / sizeof(int32_t)),
-+        n_b == 1u ? 0u : y_stride,
-+        n_b * y_stride,
-+        static_cast<uint32_t>(dst->nb[1] / sizeof(float)),
-+        static_cast<uint32_t>(dst->nb[2] / sizeof(float)));
++    if (use_grouped) {
++        const int      cc             = ggml_cuda_info().devices[ctx.device].cc;
++        const bool     use_ampere_mma = GGML_CUDA_CC_IS_NVIDIA(cc) &&
++                                        ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_AMPERE;
++        const uint32_t avg_per_exp    = (n_pairs + n_experts - 1u) / n_experts;
++        const uint32_t nv             = (avg_per_exp <= 6u) ? 8u : 16u;
++        const uint32_t max_chunks     = (n_pairs + nv - 1u) / nv + n_experts;
++        ggml_cuda_pool_alloc<int32_t>  sorted_pairs(ctx.pool(), static_cast<size_t>(n_pairs));
++        ggml_cuda_pool_alloc<tb_chunk> chunks(ctx.pool(), static_cast<size_t>(max_chunks));
++
++        tb_group_ids_kernel<<<1, 256, 0, stream>>>(
++            (const int32_t *) ids->data, n_pairs, n_used, ids_stride, n_experts, nv,
++            sorted_pairs.get(), chunks.get(), max_chunks);
++
++        const dim3 grid((n_rows + ROWS - 1u) / ROWS, max_chunks, 1u);
++        if (use_ampere_mma) {
++            if (nv == 32u) {
++                mul_mat_id_tb_grouped_mma_kernel<32, kTbHeadWords><<<grid, ROWS, 0, stream>>>(
++                    (const uint32_t *) data->data, y_buf.get(), sorted_pairs.get(), chunks.get(),
++                    (const int32_t *) index->data, (const float *) scale->data,
++                    (const uint32_t *) codebook->data, (float *) dst->data,
++                    n_rows, n_tiles, n_used, y_stride_used, y_stride_token, d_stride_used, d_stride_token);
++            } else if (nv == 16u) {
++                mul_mat_id_tb_grouped_mma_kernel<16, kTbHeadWords><<<grid, ROWS, 0, stream>>>(
++                    (const uint32_t *) data->data, y_buf.get(), sorted_pairs.get(), chunks.get(),
++                    (const int32_t *) index->data, (const float *) scale->data,
++                    (const uint32_t *) codebook->data, (float *) dst->data,
++                    n_rows, n_tiles, n_used, y_stride_used, y_stride_token, d_stride_used, d_stride_token);
++            } else {
++                mul_mat_id_tb_grouped_mma_kernel<8, kTbHeadWords><<<grid, ROWS, 0, stream>>>(
++                    (const uint32_t *) data->data, y_buf.get(), sorted_pairs.get(), chunks.get(),
++                    (const int32_t *) index->data, (const float *) scale->data,
++                    (const uint32_t *) codebook->data, (float *) dst->data,
++                    n_rows, n_tiles, n_used, y_stride_used, y_stride_token, d_stride_used, d_stride_token);
++            }
++        } else if (nv == 16u) {
++            mul_mat_id_tb_grouped_kernel<ROWS, 16, kTbHeadWords><<<grid, ROWS, 0, stream>>>(
++                (const uint32_t *) data->data, y_buf.get(), sorted_pairs.get(), chunks.get(),
++                (const int32_t *) index->data, (const float *) scale->data,
++                (const uint32_t *) codebook->data, (float *) dst->data,
++                n_rows, n_tiles, n_used, y_stride_used, y_stride_token, d_stride_used, d_stride_token);
++        } else {
++            mul_mat_id_tb_grouped_kernel<ROWS, 8, kTbHeadWords><<<grid, ROWS, 0, stream>>>(
++                (const uint32_t *) data->data, y_buf.get(), sorted_pairs.get(), chunks.get(),
++                (const int32_t *) index->data, (const float *) scale->data,
++                (const uint32_t *) codebook->data, (float *) dst->data,
++                n_rows, n_tiles, n_used, y_stride_used, y_stride_token, d_stride_used, d_stride_token);
++        }
++        return;
++    }
++
++    const dim3 grid((n_rows + ROWS - 1u) / ROWS, n_pairs, 1u);
++    if (n_pairs <= 32u && n_tiles == 4u) {
++        constexpr int SPLIT = 4;
++        mul_mat_id_tb_kernel<ROWS, SPLIT, kTbHeadWords><<<grid, ROWS * SPLIT, 0, stream>>>(
++            (const uint32_t *) data->data, y_buf.get(), (const int32_t *) ids->data,
++            (const int32_t *) index->data, (const float *) scale->data,
++            (const uint32_t *) codebook->data, (float *) dst->data,
++            n_rows, n_tiles, n_used, ids_stride, y_stride_used, y_stride_token, d_stride_used, d_stride_token);
++    } else if (n_pairs <= 32u && n_tiles == 2u) {
++        constexpr int SPLIT = 2;
++        mul_mat_id_tb_kernel<ROWS, SPLIT, kTbHeadWords><<<grid, ROWS * SPLIT, 0, stream>>>(
++            (const uint32_t *) data->data, y_buf.get(), (const int32_t *) ids->data,
++            (const int32_t *) index->data, (const float *) scale->data,
++            (const uint32_t *) codebook->data, (float *) dst->data,
++            n_rows, n_tiles, n_used, ids_stride, y_stride_used, y_stride_token, d_stride_used, d_stride_token);
++    } else {
++        constexpr int SPLIT = 1;
++        mul_mat_id_tb_kernel<ROWS, SPLIT, kTbHeadWords><<<grid, ROWS * SPLIT, 0, stream>>>(
++            (const uint32_t *) data->data, y_buf.get(), (const int32_t *) ids->data,
++            (const int32_t *) index->data, (const float *) scale->data,
++            (const uint32_t *) codebook->data, (float *) dst->data,
++            n_rows, n_tiles, n_used, ids_stride, y_stride_used, y_stride_token, d_stride_used, d_stride_token);
++    }
 +}
 +
 +bool ggml_cuda_inkling2_rot_supported(const ggml_tensor * op) {
@@ -1046,11 +2186,11 @@ index 0000000..6612243
 +    cudaStream_t stream = ctx.stream();
 +
 +    if (n == 2304u) {
-+        mul_mat_id_tb_rot_kernel<2304, 9, 128, 18><<<n_tokens, 256, 0, stream>>>(
++        mul_mat_id_tb_rot_kernel<2304, 9, 128, 18, 18><<<n_tokens, 256, 0, stream>>>(
 +            (const float *) x->data, (const float *) sign->data, (const float *) q->data,
 +            (uint32_t *) dst->data, 1u, 0u, n, y_stride, norm);
 +    } else if (n == 3072u) {
-+        mul_mat_id_tb_rot_kernel<3072, 3, 128, 24><<<n_tokens, 256, 0, stream>>>(
++        mul_mat_id_tb_rot_kernel<3072, 3, 128, 24, 24><<<n_tokens, 256, 0, stream>>>(
 +            (const float *) x->data, (const float *) sign->data, (const float *) q->data,
 +            (uint32_t *) dst->data, 1u, 0u, n, y_stride, norm);
 +    } else {
@@ -1086,21 +2226,40 @@ index 0000000..6612243
 +    const int64_t  words    = data->ne[0];
 +    cudaStream_t stream = ctx.stream();
 +
-+    constexpr uint32_t ROWS = 64u;
-+    const dim3 grid(n_vecs, (n_rows + ROWS - 1u) / ROWS, 1u);
++    const int  cc             = ggml_cuda_info().devices[ctx.device].cc;
++    const bool use_ampere_mma = GGML_CUDA_CC_IS_NVIDIA(cc) &&
++                                ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_AMPERE;
 +
 +    auto launch = [&](auto bits_tag, auto group_tag) {
 +        constexpr int BITS  = decltype(bits_tag)::value;
 +        constexpr int GROUP = decltype(group_tag)::value;
-+        if (n_vecs == 1u) {
-+            constexpr int SPLIT = 4;
-+            inkling2_nf_kernel<BITS, GROUP, SPLIT><<<grid, ROWS * SPLIT, 0, stream>>>(
++        if (use_ampere_mma && n_vecs >= 16u) {
++            const dim3 grid((n_vecs + 31u) / 32u, (n_rows + 63u) / 64u, 1u);
++            inkling2_nf_mma_kernel<BITS, GROUP><<<grid, 128, 0, stream>>>(
++                (const uint32_t *) data->data, (const uint32_t *) table->data,
++                (const uint32_t *) y->data, (float *) dst->data,
++                n_rows, n_vecs, n_groups, y_stride);
++        } else if (n_vecs >= 8u) {
++            constexpr int ROWS = 64;
++            constexpr int NV   = 8;
++            const dim3 grid((n_vecs + NV - 1u) / NV, (n_rows + ROWS - 1u) / ROWS, 1u);
++            inkling2_nf_mv_kernel<BITS, GROUP, ROWS, NV><<<grid, ROWS, 0, stream>>>(
++                (const uint32_t *) data->data, (const uint32_t *) table->data,
++                (const uint32_t *) y->data, (float *) dst->data,
++                n_rows, n_vecs, n_groups, y_stride);
++        } else if (n_vecs >= 2u) {
++            constexpr int ROWS = 64;
++            constexpr int NV   = 4;
++            const dim3 grid((n_vecs + NV - 1u) / NV, (n_rows + ROWS - 1u) / ROWS, 1u);
++            inkling2_nf_mv_kernel<BITS, GROUP, ROWS, NV><<<grid, ROWS, 0, stream>>>(
 +                (const uint32_t *) data->data, (const uint32_t *) table->data,
 +                (const uint32_t *) y->data, (float *) dst->data,
 +                n_rows, n_vecs, n_groups, y_stride);
 +        } else {
-+            constexpr int SPLIT = 1;
-+            inkling2_nf_kernel<BITS, GROUP, SPLIT><<<grid, ROWS * SPLIT, 0, stream>>>(
++            constexpr int ROWS  = 32;
++            constexpr int SPLIT = 6;
++            const dim3 grid(1u, (n_rows + ROWS - 1u) / ROWS, 1u);
++            inkling2_nf_kernel<BITS, GROUP, ROWS, SPLIT><<<grid, ROWS * SPLIT, 0, stream>>>(
 +                (const uint32_t *) data->data, (const uint32_t *) table->data,
 +                (const uint32_t *) y->data, (float *) dst->data,
 +                n_rows, n_vecs, n_groups, y_stride);
