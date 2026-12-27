@@ -1,0 +1,103 @@
+name: Build for RTX 3050 (sm_86)
+
+# Builds the Neutrino-2 patched llama.cpp (ggml-org/llama.cpp @ 1579b02 +
+# patches/llama.cpp-neutrino2-cuda.patch) targeting the RTX 3050 laptop GPU
+# (Ampere, compute capability 8.6) and uploads the binaries as artifacts.
+# No GPU is present on the runners: this compiles kernels for sm_86 only,
+# so the artifacts are small and tuned for the target card.
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  LLAMA_COMMIT: 1579b02545274244eb159d204218d8dfab37baf0
+  CUDA_ARCH: "86"
+
+jobs:
+  linux:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install CUDA 12.4 + ninja
+        run: |
+          wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/cuda-keyring_1.1-1_all.deb
+          sudo dpkg -i cuda-keyring_1.1-1_all.deb
+          sudo apt-get update
+          sudo apt-get install -y cuda-toolkit-12-4 ninja-build
+
+      - name: Clone llama.cpp at pinned commit and apply Neutrino-2 patch
+        run: |
+          git clone https://github.com/ggml-org/llama.cpp.git llama.cpp
+          git -C llama.cpp checkout "$LLAMA_COMMIT"
+          git -C llama.cpp apply ../patches/llama.cpp-neutrino2-cuda.patch
+
+      - name: Configure (sm_86 / RTX 3050)
+        env:
+          CUDA_PATH: /usr/local/cuda-12.4
+          CC: gcc
+          CXX: g++
+        run: |
+          cmake -S llama.cpp -B build \
+            -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DGGML_CUDA=ON \
+            -DGGML_CUDA_GRAPHS=ON \
+            -DCMAKE_CUDA_ARCHITECTURES="$CUDA_ARCH" \
+            -DLLAMA_BUILD_TESTS=OFF \
+            -DLLAMA_BUILD_EXAMPLES=OFF
+
+      - name: Build llama-server + llama-bench
+        run: cmake --build build --parallel --target llama-server llama-bench
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: neutrino2-linux-rtx3050-sm86-${{ github.sha }}
+          path: build/bin/
+          if-no-files-found: error
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Clone llama.cpp at pinned commit and apply Neutrino-2 patch
+        shell: bash
+        run: |
+          git clone https://github.com/ggml-org/llama.cpp.git llama.cpp
+          git -C llama.cpp checkout "$LLAMA_COMMIT"
+          git -C llama.cpp apply ../patches/llama.cpp-neutrino2-cuda.patch
+
+      - name: Configure (sm_86 / RTX 3050)
+        shell: pwsh
+        run: |
+          $cuda = Get-ChildItem "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA" -Directory |
+            Sort-Object Name -Descending | Select-Object -First 1
+          if (-not $cuda) { throw "CUDA toolkit not found on runner" }
+          $env:CUDA_PATH = $cuda.FullName
+          cmake -S llama.cpp -B build `
+            -G "Visual Studio 17 2022" -A x64 `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DGGML_CUDA=ON `
+            -DGGML_CUDA_GRAPHS=ON `
+            -DCMAKE_CUDA_ARCHITECTURES="$env:CUDA_ARCH" `
+            -DLLAMA_BUILD_TESTS=OFF `
+            -DLLAMA_BUILD_EXAMPLES=OFF
+
+      - name: Build llama-server + llama-bench
+        shell: pwsh
+        run: cmake --build build --config Release --parallel --target llama-server llama-bench
+
+      - name: Zip binaries
+        shell: pwsh
+        run: Compress-Archive -Path build\bin\Release\* -DestinationPath neutrino2-windows-rtx3050-sm86.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: neutrino2-windows-rtx3050-sm86-${{ github.sha }}
+          path: neutrino2-windows-rtx3050-sm86.zip
+          if-no-files-found: error
