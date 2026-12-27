@@ -72,12 +72,20 @@ jobs:
           git -C llama.cpp checkout "$LLAMA_COMMIT"
           git -C llama.cpp apply ../patches/llama.cpp-neutrino2-cuda.patch
 
+      - name: Install CUDA 12.4 (network installer)
+        shell: pwsh
+        run: |
+          $exe = "$env:TEMP\cuda_12.4.0_windows_network.exe"
+          Invoke-WebRequest -Uri "https://developer.download.nvidia.com/compute/cuda/12.4.0/network_installers/cuda_12.4.0_windows_network.exe" -OutFile $exe
+          Start-Process $exe -ArgumentList '-s','nvcc_12.4','cudart_12.4','cuobjdump_12.4','cusparse_12.4','visual_studio_integration_12.4' -Wait
+          Get-ChildItem "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA" -Directory | ForEach-Object { $_.FullName }
+
       - name: Configure (sm_86 / RTX 3050)
         shell: pwsh
         run: |
-          $cuda = Get-ChildItem "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA" -Directory |
-            Sort-Object Name -Descending | Select-Object -First 1
-          if (-not $cuda) { throw "CUDA toolkit not found on runner" }
+          $cuda = Get-ChildItem "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.4" -Directory -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $cuda) { $cuda = Get-ChildItem "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA" -Directory | Sort-Object Name -Descending | Select-Object -First 1 }
+          if (-not $cuda) { throw "CUDA toolkit not found on runner after install" }
           $env:CUDA_PATH = $cuda.FullName
           cmake -S llama.cpp -B build `
             -G "Visual Studio 17 2022" -A x64 `
