@@ -5562,3 +5562,34 @@ index 0000000..6984827
 +    std::printf("ALL test-basin-kv PASSED\n");
 +    return 0;
 +}
+diff --git a/common/parsers/inkling.cpp b/common/parsers/inkling.cpp
+--- a/common/parsers/inkling.cpp
++++ b/common/parsers/inkling.cpp
+@@ -107,14 +107,25 @@ common_chat_params common_chat_params_init_inkling(const common_chat_template &
+         auto think    = p.token(THINK);
+         auto thinking = p.rule("thinking", extract_reasoning ? think + p.reasoning(p.until(end)) + end :
+                                                                p.atomic(p.content(think)) + p.content(p.until(end) + end));
+-        auto text     = p.rule("text", p.token(TEXT) + p.content(p.until(end)) + end);
++        // When thinking is suppressed (enable_thinking=false /
++        // reasoning_effort=none) the generation prompt already ends with
++        // HEADER+TEXT, so the model emits bare text with no block prefix.
++        // Accept that form as a text block too: previously it matched zero
++        // blocks, so streamed chat replies emitted no content deltas at all
++        // (non-streaming responses were unaffected).
++        // The bare form must not swallow a following block header: with
++        // tools enabled a reply may start with HEADER+NAME+TOOL_JSON, which
++        // the tool-call rules below own. Ordered choice tries the full
++        // HEADER+TEXT block first, then bare text guarded by HEADER lookahead.
++        auto text     = p.rule("text", (header + p.token(TEXT) + p.content(p.until(end)) + end) |
++                                       (p.negate(header) + p.content(p.until(end)) + p.optional(end)));
+ 
+         if (has_response_format) {
+             auto response_format = p.rule("response-format", p.content(p.schema(p.json(), "response-format-schema", inputs.json_schema)));
+             return p.zero_or_more(header + thinking) + header + p.token(TEXT) + response_format + end;
+         }
+ 
+-        auto blocks = p.zero_or_more(header + (thinking | text));
++        auto blocks = p.zero_or_more((header + thinking) | text);
+ 
+         if (!use_tools) {
+             return blocks;
