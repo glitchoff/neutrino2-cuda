@@ -88,13 +88,15 @@ jobs:
       - name: Configure (sm_86 / RTX 3050)
         shell: pwsh
         run: |
-          $cuda = Get-ChildItem "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.4" -Directory -ErrorAction SilentlyContinue | Select-Object -First 1
-          if (-not $cuda) { $cuda = Get-ChildItem "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA" -Directory | Sort-Object Name -Descending | Select-Object -First 1 }
-          if (-not $cuda) { throw "CUDA toolkit not found on runner after install" }
-          $env:CUDA_PATH = $cuda.FullName
-          $env:PATH = "$($cuda.FullName)\bin;$env:PATH"
+          $cudaRoot = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.4"
+          if (-not (Test-Path "$cudaRoot\bin\nvcc.exe")) {
+            $cudaRoot = (Get-ChildItem "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA" -Directory | Sort-Object Name -Descending | Select-Object -First 1).FullName
+          }
+          if (-not (Test-Path "$cudaRoot\bin\nvcc.exe")) { throw "nvcc.exe not found under $cudaRoot after install" }
+          $env:CUDA_PATH = $cudaRoot
+          $env:PATH = "$cudaRoot\bin;$env:PATH"
           cmake -S llama.cpp -B build `
-            -DCMAKE_CUDA_COMPILER="$($cuda.FullName)\bin\nvcc.exe" `
+            -DCMAKE_CUDA_COMPILER="$cudaRoot\bin\nvcc.exe" `
             -G Ninja `
             -DCMAKE_BUILD_TYPE=Release `
             -DGGML_CUDA=ON `
